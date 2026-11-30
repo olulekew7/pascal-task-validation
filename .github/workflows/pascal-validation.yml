@@ -1,0 +1,47 @@
+name: Pascal Linux Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  environment-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Verify Linux environment
+        run: |
+          uname -a
+          lscpu
+          free -h
+          df -h
+
+      - name: Verify development tools
+        run: |
+          git --version
+          python3 --version
+          docker version
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.202'
+
+      - name: Verify .NET SDK
+        run: |
+          dotnet --info
+          dotnet --list-sdks
+
+      - name: Verify Docker runtime
+        run: docker run --rm hello-world
+
+      - name: Resolve Docker image digests
+        run: |
+          docker buildx imagetools inspect mcr.microsoft.com/dotnet/sdk:9.0
+          docker buildx imagetools inspect mcr.microsoft.com/dotnet/runtime:9.0
+
+      - name: Environment validation complete
+        run: echo "Pascal Linux environment verification successful."
