@@ -13,7 +13,7 @@ def run(*args, **kw):
     return subprocess.run(list(args),check=True,text=True,**kw)
 
 def sdk_clean(report_path):
-    report={'source':SOURCE,'limit_bytes':LIMIT,'removed_xml_docs':[],'large_binary_files':[],'unresolved_large_text':[],'status':'started'}
+    report={'source':SOURCE,'limit_bytes':LIMIT,'removed_xml_docs':[],'removed_unused_headers':[],'large_binary_files':[],'unresolved_large_text':[],'status':'started'}
     try:
         run('docker','pull','--platform','linux/amd64',SOURCE)
         cfg=json.loads(run('docker','image','inspect',SOURCE,capture_output=True).stdout)[0]['Config']
@@ -43,6 +43,10 @@ def sdk_clean(report_path):
                         except ET.ParseError: is_sdk_doc=False
                     if is_sdk_doc:
                         report['removed_xml_docs'].append({'path':path,'bytes':entry.size,'sha256':hashlib.sha256(data).hexdigest()}); continue
+                    # Generated Perl C development header, not needed by Perl runtime or F#/.NET builds.
+                    # Exact path and digest-independent content classification; other large text still fails closed.
+                    if path == 'usr/lib/x86_64-linux-gnu/perl/5.36.0/CORE/charclass_invlists.h' and mime == 'text/plain' and enc == 'us-ascii':
+                        report['removed_unused_headers'].append({'path':path,'bytes':entry.size,'sha256':hashlib.sha256(data).hexdigest()}); continue
                     report['unresolved_large_text'].append({'path':path,'bytes':entry.size,'mime':mime,'encoding':enc})
                     dst.addfile(entry,src.extractfile(entry))
             if report['unresolved_large_text']: raise RuntimeError('Unrecognized large text file; no image will be imported or published')
@@ -62,6 +66,7 @@ def sdk_clean(report_path):
         # Generic offline F# smoke build, independent of task source.
         run('docker','run','--rm','--network','none','--entrypoint','sh',LOCAL,'-ec',
             'mkdir /tmp/smoke; cd /tmp/smoke; dotnet new console -lang F# --framework net9.0 --no-restore; printf \'<configuration><packageSources><clear/></packageSources></configuration>\' > NuGet.Config; dotnet build -c Release -p:NuGetAudit=false; dotnet bin/Release/net9.0/smoke.dll')
+        run('docker','run','--rm','--network','none','--entrypoint','perl',LOCAL,'-e','print qq(Perl runtime OK\\n)')
         report.update(status='passed',sdk=sdk,layers=info['RootFS']['Layers'])
     except Exception as exc:
         report.update(status='failed',error=str(exc)); raise
