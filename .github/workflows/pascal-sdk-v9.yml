@@ -1,0 +1,104 @@
+name: SDK base cleanup and V9 packaging
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_sdk:
+        description: 'Publish the cleaned SDK-only base to GHCR (requires registry permission) and build V9'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  sdk-cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout private validation repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Audit and rebuild the public SDK filesystem
+        run: python3 pascal_v9_prepare.py clean --report sdk-base-audit.json
+
+      - name: Publish only the cleaned SDK base and pin V9
+        if: inputs.publish_sdk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="ghcr.io/$owner/dotnet-sdk9-clean"
+          tag="$repo:9.0-clean-${GITHUB_RUN_ID}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag dotnet-sdk9-clean:ci "$tag"
+          docker push "$tag" | tee sdk-push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' sdk-push.log | tail -1)
+          test -n "$digest"
+          image="$repo@$digest"
+          printf '%s\n' "$image" > sdk-image-reference.txt
+          python3 pascal_v9_prepare.py package --image "$image"
+
+      - name: Build both V9 task images
+        if: inputs.publish_sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p v9-validation
+          python3 -m zipfile -e secure_pattern_matching_v9.zip v9-validation
+          cd v9-validation/secure_pattern_matching
+          timeout 600 docker build --platform linux/amd64 -f agent-base/Dockerfile -t v9-agent-local .
+          timeout 600 docker build --platform linux/amd64 -f verifier/Dockerfile -t v9-judge-local .
+
+      - name: Check offline matching in agent image
+        if: inputs.publish_sdk
+        run: |
+          docker run --rm --network none --cpus 1 --memory 4g --entrypoint sh v9-agent-local -ec '
+            cp -R /frontier/task/repo /tmp/engine-test
+            chmod -R u+w /tmp/engine-test
+            cd /tmp/engine-test
+            dotnet build runner/Runner.csproj -c Release -p:TargetFrameworks=net9.0 -p:NuGetAudit=false
+            result=$(printf "%s" '\''{"Pattern":"AUTH:[A-Z]+:[0-9]+;","Text":"x AUTH:OK:42; y","Repeats":1}'\'' | dotnet runner/bin/Release/net9.0/Runner.dll)
+            test "$result" = "[[2,11]]"
+          '
+
+      - name: Test whether registry image is anonymously readable
+        if: inputs.publish_sdk
+        shell: bash
+        run: |
+          docker logout ghcr.io
+          if docker manifest inspect "$(cat sdk-image-reference.txt)" >/dev/null 2>&1; then
+            echo 'Anonymous registry access passed.' | tee sdk-registry-access.txt
+          else
+            echo 'Anonymous registry access not established. Do not upload to Pascal until registry access is approved and verified.' | tee sdk-registry-access.txt
+          fi
+
+      - name: Upload V9 candidate after successful builds
+        if: success() && inputs.publish_sdk
+        uses: actions/upload-artifact@v4
+        with:
+          name: pascal-v9-candidate
+          path: |
+            secure_pattern_matching_v9.zip
+            sdk-image-reference.txt
+            sdk-registry-access.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload SDK audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-base-audit
+          path: |
+            sdk-base-audit.json
+            sdk-image-reference.txt
+            sdk-registry-access.txt
+          if-no-files-found: warn
+          retention-days: 3
