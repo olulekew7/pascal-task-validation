@@ -1,0 +1,29 @@
+name: Pascal Task V5 Linux Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  task-validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout private validation files
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate task in Docker
+        run: python3 pascal-ci-v5.py
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pascal-linux-v5-report
+          path: pascal-linux-v5-report.json
+          if-no-files-found: warn
+          retention-days: 3
