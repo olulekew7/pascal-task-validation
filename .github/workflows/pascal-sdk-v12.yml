@@ -1,0 +1,98 @@
+name: V12 approved APT SDK provisioning
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Debian base with signed Microsoft package feed only
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 debian:bookworm-slim
+          base=$(docker image inspect debian:bookworm-slim --format '{{index .RepoDigests 0}}')
+          mkdir -p "$RUNNER_TEMP/apt-base"
+          cat > "$RUNNER_TEMP/apt-base/Dockerfile" <<EOF
+          FROM $base
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/packages-microsoft-prod.deb && dpkg -i /tmp/packages-microsoft-prod.deb && rm /tmp/packages-microsoft-prod.deb && apt-get update && apt-cache show dotnet-sdk-9.0=9.0.321-1 >/dev/null && rm -rf /var/lib/apt/lists/*
+          EOF
+          docker build --platform linux/amd64 -t v12-apt-base "$RUNNER_TEMP/apt-base"
+          docker run --rm v12-apt-base sh -ec '! command -v dotnet && test ! -d /usr/share/dotnet'
+      - name: Publish public tooling base only and generate pinned task
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/dotnet9-apt-base"
+          tag="$repo:bookworm-${GITHUB_RUN_ID}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag v12-apt-base "$tag"
+          docker push "$tag" | tee v12-push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' v12-push.log | tail -1)
+          test -n "$digest"
+          image="$repo@$digest"
+          printf '%s\n' "$image" > v12-image-reference.txt
+          python3 pascal_v12_prepare.py --image "$image"
+      - name: Build agent and verifier from V12
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m zipfile -e secure_pattern_matching_v12.zip "$RUNNER_TEMP/v12-task"
+          cd "$RUNNER_TEMP/v12-task/secure_pattern_matching"
+          timeout 600 docker build --platform linux/amd64 -f agent-base/Dockerfile -t v12-agent .
+          timeout 600 docker build --platform linux/amd64 -f verifier/Dockerfile -t v12-verifier .
+      - name: Offline baseline and reference compilation and correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cpus 1 --memory 4g --entrypoint sh v12-agent -ec '
+            cp -R /frontier/task/repo /tmp/engine-test
+            chmod -R u+w /tmp/engine-test
+            cd /tmp/engine-test
+            test "$(dotnet --version)" = 9.0.321
+            dotnet build runner/Runner.csproj -c Release -p:TargetFrameworks=net9.0 -p:NuGetAudit=false
+            result=$(printf "%s" '\''{"Pattern":"AUTH:[A-Z]+:[0-9]+;","Text":"x AUTH:OK:42; y","Repeats":1}'\'' | dotnet runner/bin/Release/net9.0/Runner.dll)
+            test "$result" = "[[2,11]]"
+          '
+          docker run --rm --network none --cpus 1 --memory 4g --entrypoint python3 v12-verifier -c '
+          import sys, tempfile, pathlib, shutil, subprocess, json
+          sys.path.insert(0,"/opt/frontier/task")
+          import evaluator as e
+          root=pathlib.Path("/opt/frontier/task")
+          with tempfile.TemporaryDirectory() as d:
+              tree=pathlib.Path(d)/"app"; shutil.copytree(root/"harbor/app",tree)
+              for p in [tree,*tree.rglob("*")]: p.chmod(p.stat().st_mode|0o200)
+              assert e.strict_patch(root/"reference.patch")
+              subprocess.run(["git","-C",str(tree),"apply",str(root/"reference.patch")],check=True)
+              subprocess.run(["dotnet","build","runner/Runner.csproj","-c","Release","-p:TargetFrameworks=net9.0","-p:NuGetAudit=false"],cwd=tree,check=True)
+              for req in e.correctness():
+                  out=subprocess.check_output(["dotnet",str(tree/"runner/bin/Release/net9.0/Runner.dll")],input=json.dumps(req),text=True)
+                  assert json.loads(out)==e.expected(req)
+          print("Trusted reference: all correctness cases passed")
+          '
+      - name: Check anonymous registry access
+        shell: bash
+        run: |
+          docker logout ghcr.io
+          if docker manifest inspect "$(cat v12-image-reference.txt)" >/dev/null 2>&1; then
+            echo 'Anonymous registry access passed.' | tee v12-registry-access.txt
+          else
+            echo 'Registry not anonymously accessible; make only the SDK feed base package public if permitted, then rerun.' | tee v12-registry-access.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pascal-v12-candidate
+          path: |
+            secure_pattern_matching_v12.zip
+            v12-image-reference.txt
+            v12-registry-access.txt
+          if-no-files-found: error
+          retention-days: 3
