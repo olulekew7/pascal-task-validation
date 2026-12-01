@@ -10,6 +10,7 @@ jobs:
   task-validation:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+
     steps:
       - name: Checkout private validation files
         uses: actions/checkout@v4
@@ -17,6 +18,8 @@ jobs:
           persist-credentials: false
 
       - name: Validate task in Docker
+        env:
+          PASCAL_TRUSTED_CI_NAMESPACE_TEST: '1'
         run: python3 pascal-ci-v5.py
 
       - name: Upload diagnostic report
